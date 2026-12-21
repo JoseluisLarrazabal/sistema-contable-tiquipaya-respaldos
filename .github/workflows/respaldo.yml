@@ -51,7 +51,8 @@ jobs:
         run: |
           set -euo pipefail
           # sin --clobber: si la etiqueta ya existe, falla en vez de pisar
-          gh release create "$ETIQUETA" "$ARCHIVO" --target "$GITHUB_SHA" --title "$ETIQUETA" \
+          # sin --target: si main cambia el workflow durante la corrida, GitHub niega (403) la etiqueta sobre el commit viejo
+          gh release create "$ETIQUETA" "$ARCHIVO" --title "$ETIQUETA" \
             --notes "Respaldo cifrado con age. Procedimiento de restauración: docs/respaldo.md del repo del sistema."
 
       - name: Copia en Cloudflare R2
