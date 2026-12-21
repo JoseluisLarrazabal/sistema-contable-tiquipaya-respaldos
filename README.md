@@ -4,7 +4,8 @@ Repositorio **privado**. Guarda los respaldos cifrados de la base de producción
 
 ## Qué hace
 Cada día a las 03:17 (hora de La Paz) el workflow `respaldo`:
-1. Vuelca con la CLI de Supabase (`respaldar.sh`, con `PGSSLMODE=require`): los datos de `app` y `auth`, el esquema de `app` y `public`, los roles, la lista de versiones de migraciones y el historial completo `migraciones.sql` (trae el SQL de cada migración, para reconstruir sin el repo de código). Falla si el volcado sale casi vacío o si las migraciones cambiaron durante el volcado.
+1. Vuelca con la CLI de Supabase (`respaldar.sh`): los datos de `app` y `auth`, el esquema de `app` y `public`, los roles, la lista de versiones de migraciones y el historial completo `migraciones.sql` (esquema y filas, se carga tal cual en una base vacía; trae el SQL de cada migración, para reconstruir sin el repo de código). Falla si el volcado sale casi vacío o si las migraciones cambiaron durante el volcado.
+   **TLS.** `PGSSLMODE=require` solo cubre a `psql`: la CLI 3.5.0 genera un script de `pg_dump` que exporta solo `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` y `PGDATABASE`, así que ni esa variable ni `?sslmode=require` llegan al volcado. Lo que obliga TLS en el volcado es activar «Enforce SSL» en Supabase (Database → Settings → SSL Configuration). Es un requisito de configuración, también al crear un proyecto nuevo.
 2. Empaqueta todo en un tar y lo cifra con `age` (llave pública en la variable `AGE_RECIPIENT`).
 3. Lo sube como asset de un release `respaldo-AAAA-MM-DD-HHMM` (hora de La Paz). Nunca pisa un release anterior.
 4. Sube una segunda copia a Cloudflare R2: siempre a `diario/` y a `mensual/` si ese mes todavía no tiene ninguna.

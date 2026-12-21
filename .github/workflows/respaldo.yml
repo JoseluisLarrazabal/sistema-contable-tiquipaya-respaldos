@@ -30,7 +30,7 @@ jobs:
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
-          PGSSLMODE: require # la conexión a producción siempre con TLS
+          PGSSLMODE: require # solo cubre psql; el volcado de la CLI lo exige «Enforce SSL» en Supabase (README)
         run: |
           set -euo pipefail
           [ -n "$SUPABASE_DB_URL" ] || { echo "::error::falta el secreto SUPABASE_DB_URL"; exit 1; }
