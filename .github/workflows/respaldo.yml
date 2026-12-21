@@ -1,0 +1,100 @@
+name: respaldo
+
+on:
+  schedule:
+    - cron: "0 7 * * *" # 03:00 America/La_Paz (UTC-4)
+  workflow_dispatch:
+
+permissions:
+  contents: write # crear y borrar releases de este repo
+
+concurrency:
+  group: respaldo
+  cancel-in-progress: false
+
+jobs:
+  respaldo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v3
+        with:
+          version: 3.5.0
+      - name: Instalar age
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq age
+
+      - name: Respaldar y cifrar
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          [ -n "$SUPABASE_DB_URL" ] || { echo "::error::falta el secreto SUPABASE_DB_URL"; exit 1; }
+          [ -n "$AGE_RECIPIENT" ] || { echo "::error::falta la variable AGE_RECIPIENT"; exit 1; }
+          # además del secreto entero, se tachan la clave y el host por separado
+          pw="${SUPABASE_DB_URL#*://*:}"; pw="${pw%%@*}"; echo "::add-mask::$pw"
+          host="${SUPABASE_DB_URL##*@}"; host="${host%%[:/]*}"; echo "::add-mask::$host"
+          FECHA=$(TZ=America/La_Paz date +%F)
+          ARCHIVO="$RUNNER_TEMP/respaldo-$FECHA.tar.age"
+          echo "FECHA=$FECHA" >> "$GITHUB_ENV"
+          echo "ARCHIVO=$ARCHIVO" >> "$GITHUB_ENV"
+          TMPDIR="$RUNNER_TEMP" bash respaldar.sh "$ARCHIVO"
+
+      - name: Subir a un release de GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="respaldo-$FECHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$ARCHIVO" --clobber # repetición del mismo día
+          else
+            gh release create "$tag" "$ARCHIVO" --target "$GITHUB_SHA" --title "$tag" \
+              --notes "Respaldo cifrado con age. Procedimiento de restauración: docs/respaldo.md del repo del sistema."
+          fi
+
+      - name: Copia en Cloudflare R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ] || [ -z "$R2_BUCKET" ]; then
+            echo "::warning::Falta configuración de R2 (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT o R2_BUCKET): no se subió la segunda copia"
+            exit 0
+          fi
+          echo "::add-mask::$R2_ENDPOINT"
+          export AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
+          export AWS_DEFAULT_REGION=auto
+          # aws-cli >= 2.23 añade sumas de verificación que R2 no acepta en todas las operaciones
+          export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+          claves=("diario/respaldo-$FECHA.tar.age")
+          [ "${FECHA:8:2}" = "01" ] && claves+=("mensual/respaldo-$FECHA.tar.age")
+          local_bytes=$(stat -c %s "$ARCHIVO")
+          for k in "${claves[@]}"; do
+            aws s3 cp "$ARCHIVO" "s3://$R2_BUCKET/$k" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+            remoto=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$k" --endpoint-url "$R2_ENDPOINT" --query ContentLength --output text)
+            [ "$remoto" = "$local_bytes" ] || { echo "::error::R2 guardó $remoto bytes y se esperaban $local_bytes"; exit 1; }
+          done
+
+      - name: Podar releases diarios de más de 30 días
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          corte=$(date -d '30 days ago' +%F)
+          gh release list --limit 1000 --json tagName --jq '.[].tagName' | while read -r tag; do
+            [[ "$tag" =~ ^respaldo-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
+            dia="${tag#respaldo-}"
+            # el del día 1 de cada mes se conserva para siempre
+            if [[ "$dia" < "$corte" && "${dia:8:2}" != "01" ]]; then
+              gh release delete "$tag" --cleanup-tag --yes
+            fi
+          done
+
+      - name: Borrar archivos temporales
+        if: always()
+        run: rm -rf "$RUNNER_TEMP"/respaldo*
