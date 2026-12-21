@@ -3,14 +3,14 @@
 Repositorio **privado**. Guarda los respaldos cifrados de la base de producción (Supabase). No tiene código del sistema.
 
 ## Qué hace
-Cada día a las 03:00 (hora de La Paz) el workflow `respaldo`:
-1. Vuelca los datos de `app` y `auth`, el esquema, los roles y la lista de migraciones (`respaldar.sh`, con la CLI de Supabase).
+Cada día a las 03:17 (hora de La Paz) el workflow `respaldo`:
+1. Vuelca con la CLI de Supabase (`respaldar.sh`, siempre por TLS): los datos de `app` y `auth`, el esquema de `app` y `public`, los roles, la lista de versiones de migraciones y el historial completo `migraciones.sql` (trae el SQL de cada migración, para reconstruir sin el repo de código). Falla si el volcado sale casi vacío o si las migraciones cambiaron durante el volcado.
 2. Empaqueta todo en un tar y lo cifra con `age` (llave pública en la variable `AGE_RECIPIENT`).
-3. Lo sube como asset de un release `respaldo-AAAA-MM-DD` de este repo.
-4. Sube una segunda copia a Cloudflare R2: `diario/respaldo-AAAA-MM-DD.tar.age` y, el día 1, también `mensual/...`.
-5. Borra los releases diarios de más de 30 días. El del día 1 de cada mes se conserva siempre (mínimo 5 años).
+3. Lo sube como asset de un release `respaldo-AAAA-MM-DD-HHMM` (hora de La Paz). Nunca pisa un release anterior.
+4. Sube una segunda copia a Cloudflare R2: siempre a `diario/` y a `mensual/` si ese mes todavía no tiene ninguna.
+5. Corre la autoprueba `podar.test.sh` y poda los releases con `podar.sh`: conserva siempre los 90 más recientes y, además, el primero de cada mes para siempre (mínimo 5 años). Las etiquetas que no son `respaldo-AAAA-MM-DD[-HHMM]` se ignoran.
 
-Si algo falla, el workflow falla y GitHub avisa por correo al dueño del repo.
+**Avisos.** Si una corrida falla, GitHub avisa por correo a quien editó por última vez el cron del workflow (no necesariamente al dueño del repo). Si la corrida no se ejecuta (workflow deshabilitado, cron que no dispara), no avisa nadie: revise de vez en cuando que haya un release reciente.
 
 ## Configuración (Settings → Secrets and variables → Actions)
 | Nombre | Tipo | Qué es |
@@ -22,15 +22,17 @@ Si algo falla, el workflow falla y GitHub avisa por correo al dueño del repo.
 | `R2_ENDPOINT` | variable | `https://<account_id>.r2.cloudflarestorage.com` |
 | `R2_BUCKET` | variable | Nombre del bucket |
 
-Si falta alguno de los cuatro de R2, el workflow avisa con una advertencia y sigue: la copia de GitHub se hace igual. Si están todos y la subida falla, el workflow falla.
+Si `R2_BUCKET` no está definida, el workflow avisa con una advertencia y sigue. Si está definida y falta cualquier otra credencial de R2, o si la subida falla, el job **falla**, pero después de subir el release de GitHub (esa copia ya existe).
 
-**Expiración en R2:** el workflow nunca borra de R2. En Cloudflare hay que crear una regla de ciclo de vida (bucket → Settings → Object lifecycle rules) que elimine el prefijo `diario/` a los 30 días. `mensual/` no lleva regla.
+**Expiración en R2:** el workflow nunca borra de R2. En Cloudflare hay que crear una regla de ciclo de vida (bucket → Settings → Object lifecycle rules) que elimine el prefijo `diario/` a los **90 días**. `mensual/` no lleva regla de borrado y conviene ponerle un bucket lock (retención) para que nadie lo borre por error.
 
 ## Correrlo a mano
 Actions → `respaldo` → Run workflow. O con `gh workflow run respaldo`.
 
 ## Restaurar
-El procedimiento paso a paso está en `docs/respaldo.md` del repo del sistema (`sistema-contable-tiquipaya`), junto con `scripts/restaurar-respaldo.sh`. Hace falta la llave privada age.
+El procedimiento paso a paso está en `docs/respaldo.md` del repo del sistema (`sistema-contable-tiquipaya`), junto con `scripts/restaurar-respaldo.sh`. Hace falta la llave privada age. Para reconstruir sin el repo de código, el respaldo trae `migraciones.sql`.
 
 ## Nota
+Las acciones del workflow están fijadas por SHA (versión en el comentario). Para actualizarlas, cambie el SHA y verifique con `gh api repos/<dueño>/<acción>/git/ref/tags/<etiqueta>`.
+
 `respaldar.sh` es copia idéntica de `scripts/respaldar.sh` del repo del sistema. Si se cambia uno, se cambia el otro: la prueba de restauración usa el del repo del sistema.

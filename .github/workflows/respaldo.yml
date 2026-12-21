@@ -2,7 +2,7 @@ name: respaldo
 
 on:
   schedule:
-    - cron: "0 7 * * *" # 03:00 America/La_Paz (UTC-4)
+    - cron: "17 7 * * *" # 03:17 America/La_Paz (UTC-4)
   workflow_dispatch:
 
 permissions:
@@ -17,8 +17,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: supabase/setup-cli@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
         with:
           version: 3.5.0
       - name: Instalar age
@@ -28,6 +30,7 @@ jobs:
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+          PGSSLMODE: require # la conexión a producción siempre con TLS
         run: |
           set -euo pipefail
           [ -n "$SUPABASE_DB_URL" ] || { echo "::error::falta el secreto SUPABASE_DB_URL"; exit 1; }
@@ -35,9 +38,10 @@ jobs:
           # además del secreto entero, se tachan la clave y el host por separado
           pw="${SUPABASE_DB_URL#*://*:}"; pw="${pw%%@*}"; echo "::add-mask::$pw"
           host="${SUPABASE_DB_URL##*@}"; host="${host%%[:/]*}"; echo "::add-mask::$host"
-          FECHA=$(TZ=America/La_Paz date +%F)
-          ARCHIVO="$RUNNER_TEMP/respaldo-$FECHA.tar.age"
-          echo "FECHA=$FECHA" >> "$GITHUB_ENV"
+          # nombre con hora: una corrida nunca pisa a otra
+          ETIQUETA="respaldo-$(TZ=America/La_Paz date +%F-%H%M)"
+          ARCHIVO="$RUNNER_TEMP/$ETIQUETA.tar.age"
+          echo "ETIQUETA=$ETIQUETA" >> "$GITHUB_ENV"
           echo "ARCHIVO=$ARCHIVO" >> "$GITHUB_ENV"
           TMPDIR="$RUNNER_TEMP" bash respaldar.sh "$ARCHIVO"
 
@@ -46,13 +50,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="respaldo-$FECHA"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$ARCHIVO" --clobber # repetición del mismo día
-          else
-            gh release create "$tag" "$ARCHIVO" --target "$GITHUB_SHA" --title "$tag" \
-              --notes "Respaldo cifrado con age. Procedimiento de restauración: docs/respaldo.md del repo del sistema."
-          fi
+          # sin --clobber: si la etiqueta ya existe, falla en vez de pisar
+          gh release create "$ETIQUETA" "$ARCHIVO" --target "$GITHUB_SHA" --title "$ETIQUETA" \
+            --notes "Respaldo cifrado con age. Procedimiento de restauración: docs/respaldo.md del repo del sistema."
 
       - name: Copia en Cloudflare R2
         env:
@@ -62,17 +62,25 @@ jobs:
           R2_BUCKET: ${{ vars.R2_BUCKET }}
         run: |
           set -euo pipefail
-          if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ] || [ -z "$R2_BUCKET" ]; then
-            echo "::warning::Falta configuración de R2 (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT o R2_BUCKET): no se subió la segunda copia"
+          if [ -z "$R2_BUCKET" ]; then
+            echo "::warning::R2_BUCKET no está definida: no se subió la segunda copia"
             exit 0
+          fi
+          # con el bucket definido, que falte cualquier otra credencial es un error (el release de GitHub ya se subió)
+          if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ]; then
+            echo "::error::R2_BUCKET está definida pero falta R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY o R2_ENDPOINT"
+            exit 1
           fi
           echo "::add-mask::$R2_ENDPOINT"
           export AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
           export AWS_DEFAULT_REGION=auto
           # aws-cli >= 2.23 añade sumas de verificación que R2 no acepta en todas las operaciones
           export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
-          claves=("diario/respaldo-$FECHA.tar.age")
-          [ "${FECHA:8:2}" = "01" ] && claves+=("mensual/respaldo-$FECHA.tar.age")
+          claves=("diario/$ETIQUETA.tar.age")
+          # mensual/ recibe la copia si todavía no hay ninguna de este mes (no depende de que la corrida caiga el día 1)
+          mes="${ETIQUETA:9:7}"
+          hay=$(aws s3api list-objects-v2 --bucket "$R2_BUCKET" --prefix "mensual/respaldo-$mes-" --max-keys 1 --endpoint-url "$R2_ENDPOINT" --query KeyCount --output text)
+          [ "$hay" = "0" ] && claves+=("mensual/$ETIQUETA.tar.age")
           local_bytes=$(stat -c %s "$ARCHIVO")
           for k in "${claves[@]}"; do
             aws s3 cp "$ARCHIVO" "s3://$R2_BUCKET/$k" --endpoint-url "$R2_ENDPOINT" --only-show-errors
@@ -80,19 +88,14 @@ jobs:
             [ "$remoto" = "$local_bytes" ] || { echo "::error::R2 guardó $remoto bytes y se esperaban $local_bytes"; exit 1; }
           done
 
-      - name: Podar releases diarios de más de 30 días
+      - name: Podar releases (90 más recientes y el primero de cada mes)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          corte=$(date -d '30 days ago' +%F)
-          gh release list --limit 1000 --json tagName --jq '.[].tagName' | while read -r tag; do
-            [[ "$tag" =~ ^respaldo-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
-            dia="${tag#respaldo-}"
-            # el del día 1 de cada mes se conserva para siempre
-            if [[ "$dia" < "$corte" && "${dia:8:2}" != "01" ]]; then
-              gh release delete "$tag" --cleanup-tag --yes
-            fi
+          bash podar.test.sh
+          gh release list --limit 1000 --json tagName --jq '.[].tagName' | bash podar.sh | while read -r tag; do
+            gh release delete "$tag" --cleanup-tag --yes
           done
 
       - name: Borrar archivos temporales
