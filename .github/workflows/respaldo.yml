@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # crear y borrar releases de este repo
+  contents: read # el repo es público: el respaldo no se guarda aquí, solo en R2
 
 concurrency:
   group: respaldo
@@ -45,17 +45,7 @@ jobs:
           echo "ARCHIVO=$ARCHIVO" >> "$GITHUB_ENV"
           TMPDIR="$RUNNER_TEMP" bash respaldar.sh "$ARCHIVO"
 
-      - name: Subir a un release de GitHub
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # sin --clobber: si la etiqueta ya existe, falla en vez de pisar
-          # sin --target: si main cambia el workflow durante la corrida, GitHub niega (403) la etiqueta sobre el commit viejo
-          gh release create "$ETIQUETA" "$ARCHIVO" --title "$ETIQUETA" \
-            --notes "Respaldo cifrado con age. Procedimiento de restauración: docs/respaldo.md del repo del sistema."
-
-      - name: Copia en Cloudflare R2
+      - name: Subir a Cloudflare R2
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -63,15 +53,11 @@ jobs:
           R2_BUCKET: ${{ vars.R2_BUCKET }}
         run: |
           set -euo pipefail
-          if [ -z "$R2_BUCKET" ]; then
-            echo "::warning::R2_BUCKET no está definida: no se subió la segunda copia"
-            exit 0
-          fi
-          # con el bucket definido, que falte cualquier otra credencial es un error (el release de GitHub ya se subió)
-          if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ]; then
-            echo "::error::R2_BUCKET está definida pero falta R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY o R2_ENDPOINT"
-            exit 1
-          fi
+          # es la única copia: si falta algo, la corrida falla y GitHub avisa por correo
+          for v in R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_ENDPOINT; do
+            [ -n "${!v}" ] || { echo "::error::falta $v"; exit 1; }
+          done
+          echo "::add-mask::$R2_BUCKET"
           echo "::add-mask::$R2_ENDPOINT"
           export AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
           export AWS_DEFAULT_REGION=auto
@@ -87,16 +73,6 @@ jobs:
             aws s3 cp "$ARCHIVO" "s3://$R2_BUCKET/$k" --endpoint-url "$R2_ENDPOINT" --only-show-errors
             remoto=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$k" --endpoint-url "$R2_ENDPOINT" --query ContentLength --output text)
             [ "$remoto" = "$local_bytes" ] || { echo "::error::R2 guardó $remoto bytes y se esperaban $local_bytes"; exit 1; }
-          done
-
-      - name: Podar releases (90 más recientes y el primero de cada mes)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          bash podar.test.sh
-          gh release list --limit 1000 --json tagName --jq '.[].tagName' | bash podar.sh | while read -r tag; do
-            gh release delete "$tag" --cleanup-tag --yes
           done
 
       - name: Borrar archivos temporales
